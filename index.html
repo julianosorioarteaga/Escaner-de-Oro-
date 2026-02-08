@@ -1,0 +1,819 @@
+import React, { useState, useRef, useEffect } from 'react';
+import { Camera, Upload, Settings, Scale, Activity, Image as ImageIcon, AlertCircle, RefreshCw, FileText, X, Printer, PieChart, List, TrendingUp, LogOut, Save, History, MapPin, Hash, Calendar, Trash2, Box, Droplets, ArrowRightCircle, Sigma, Download } from 'lucide-react';
+
+export default function App() {
+  // --- ESTADOS DE LA APP ---
+  const [image, setImage] = useState(null);
+  const [imageName, setImageName] = useState("Muestra_Sin_Titulo");
+  const [processedImage, setProcessedImage] = useState(null);
+  const [maskImage, setMaskImage] = useState(null);
+  const [isProcessing, setIsProcessing] = useState(false);
+  const [errorMsg, setErrorMsg] = useState(null);
+  const [isDragging, setIsDragging] = useState(false);
+  
+  // --- PWA INSTALL STATE ---
+  const [deferredPrompt, setDeferredPrompt] = useState(null);
+
+  // --- METADATOS DE MUESTRA ---
+  const [sampleCode, setSampleCode] = useState("");
+  const [sampleFront, setSampleFront] = useState("");
+  const [sampleDate, setSampleDate] = useState(new Date().toISOString().split('T')[0]);
+  const [sampleVolume, setSampleVolume] = useState(10); 
+  const [volumeUnit, setVolumeUnit] = useState("Lts"); 
+
+  // --- HISTORIAL ---
+  const [savedSamples, setSavedSamples] = useState([]);
+  const [showHistoryModal, setShowHistoryModal] = useState(false);
+  
+  // Configuración Física
+  const [pxToMm, setPxToMm] = useState(50);
+  
+  // Calibración HSV
+  const [hMin, setHMin] = useState(35);
+  const [hMax, setHMax] = useState(60);
+  const [sMin, setSMin] = useState(40);
+  const [sMax, setSMax] = useState(100);
+  const [vMin, setVMin] = useState(30);
+  const [vMax, setVMax] = useState(100);
+
+  // Resultados
+  const [results, setResults] = useState(null);
+  const [particles, setParticles] = useState([]); 
+  const [fractionStats, setFractionStats] = useState({}); 
+  
+  const [activeTab, setActiveTab] = useState('visual'); 
+  const [showReportModal, setShowReportModal] = useState(false);
+
+  const canvasRef = useRef(null);
+  const fileInputRef = useRef(null);
+
+  // Cargar historial
+  useEffect(() => {
+    try {
+      const saved = localStorage.getItem('goldscan_history');
+      if (saved) {
+        setSavedSamples(JSON.parse(saved));
+      }
+    } catch (e) {
+      console.error("Error accediendo a localStorage:", e);
+    }
+  }, []);
+
+  // Detectar soporte PWA
+  useEffect(() => {
+    const handleBeforeInstallPrompt = (e) => {
+      e.preventDefault();
+      setDeferredPrompt(e);
+    };
+    window.addEventListener('beforeinstallprompt', handleBeforeInstallPrompt);
+    return () => window.removeEventListener('beforeinstallprompt', handleBeforeInstallPrompt);
+  }, []);
+
+  const handleInstallClick = () => {
+    if (!deferredPrompt) return;
+    deferredPrompt.prompt();
+    deferredPrompt.userChoice.then((choiceResult) => {
+      if (choiceResult.outcome === 'accepted') {
+        console.log('Usuario aceptó instalar');
+      }
+      setDeferredPrompt(null);
+    });
+  };
+
+  // --- LÓGICA DE CARGA DE ARCHIVOS ---
+  const processFile = (file) => {
+    if (!file) return;
+    if (!file.type.startsWith('image/')) {
+      setErrorMsg("El archivo debe ser una imagen (JPG, PNG).");
+      return;
+    }
+    setImageName(file.name);
+    const reader = new FileReader();
+    reader.onerror = () => setErrorMsg("Error al leer el archivo.");
+    reader.onload = (event) => {
+      setImage(event.target.result);
+      setResults(null);
+      setParticles([]);
+      setProcessedImage(null);
+      setMaskImage(null);
+      setErrorMsg(null);
+    };
+    reader.readAsDataURL(file);
+  };
+
+  const handleFileInputChange = (e) => {
+    const file = e.target.files[0];
+    processFile(file);
+    e.target.value = null; 
+  };
+
+  const handleDragOver = (e) => { e.preventDefault(); setIsDragging(true); };
+  const handleDragLeave = (e) => { e.preventDefault(); setIsDragging(false); };
+  const handleDrop = (e) => {
+    e.preventDefault();
+    setIsDragging(false);
+    const file = e.dataTransfer.files[0];
+    processFile(file);
+  };
+
+  // --- ALGORITMO DE VISIÓN Y CLASIFICACIÓN ---
+  const processImage = () => {
+    if (!image) return;
+    setIsProcessing(true);
+    setErrorMsg(null);
+
+    setTimeout(() => {
+      try {
+        const img = new Image();
+        img.src = image;
+        
+        img.onerror = () => {
+          setIsProcessing(false);
+          setErrorMsg("Error al procesar la imagen cargada.");
+        };
+
+        img.onload = () => {
+          const canvas = canvasRef.current;
+          if (!canvas) return;
+          const ctx = canvas.getContext('2d');
+          
+          const MAX_WIDTH = 800;
+          let scale = 1;
+          if (img.width > MAX_WIDTH) {
+            scale = MAX_WIDTH / img.width;
+          }
+          canvas.width = img.width * scale;
+          canvas.height = img.height * scale;
+          
+          ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+          
+          const width = canvas.width;
+          const height = canvas.height;
+          const imageData = ctx.getImageData(0, 0, width, height);
+          const data = imageData.data;
+          
+          const labels = new Int32Array(width * height).fill(0);
+          const parent = []; 
+          let nextLabel = 1;
+          
+          const find = (i) => {
+            let root = i;
+            while (parent[root] !== root) root = parent[root];
+            let curr = i;
+            while (curr !== root) {
+              let next = parent[curr];
+              parent[curr] = root;
+              curr = next;
+            }
+            return root;
+          };
+
+          const union = (i, j) => {
+            const rootI = find(i);
+            const rootJ = find(j);
+            if (rootI !== rootJ) parent[rootJ] = rootI;
+          };
+
+          const visualData = new Uint8ClampedArray(data);
+          const maskData = new Uint8ClampedArray(data.length);
+
+          for (let y = 0; y < height; y++) {
+            for (let x = 0; x < width; x++) {
+              const i = (y * width + x) * 4;
+              const idx = y * width + x;
+              
+              const { h, s, v } = rgbToHsv(data[i], data[i+1], data[i+2]);
+              const isGold = h >= hMin && h <= hMax && s >= sMin && s <= sMax && v >= vMin && v <= vMax;
+
+              if (isGold) {
+                visualData[i] = 0; visualData[i+1] = 255; visualData[i+2] = 0; 
+                maskData[i] = 255; maskData[i+1] = 255; maskData[i+2] = 255; maskData[i+3] = 255;
+
+                let left = (x > 0) ? labels[idx - 1] : 0;
+                let top = (y > 0) ? labels[idx - width] : 0;
+
+                if (left === 0 && top === 0) {
+                  labels[idx] = nextLabel;
+                  parent[nextLabel] = nextLabel;
+                  nextLabel++;
+                } else if (left !== 0 && top === 0) {
+                  labels[idx] = left;
+                } else if (left === 0 && top !== 0) {
+                  labels[idx] = top;
+                } else {
+                  labels[idx] = left;
+                  if (left !== top) union(left, top);
+                }
+              } else {
+                maskData[i] = 0; maskData[i+1] = 0; maskData[i+2] = 0; maskData[i+3] = 255;
+              }
+            }
+          }
+
+          const labelMap = {}; 
+          for (let i = 0; i < width * height; i++) {
+            if (labels[i] > 0) {
+              const root = find(labels[i]);
+              labelMap[root] = (labelMap[root] || 0) + 1;
+            }
+          }
+
+          const pxResizeFactor = 1 / scale;
+          const mmPerPxOriginal = 1 / pxToMm;
+          const mm2PerPxProcessed = Math.pow(pxResizeFactor * mmPerPxOriginal, 2);
+
+          const detectedParticles = [];
+          let totalAreaMm = 0;
+          let totalWeightMg = 0;
+          
+          // Estructura basada en la Tabla de Colores del usuario
+          const fractions = {
+            "Tipo 1": { count: 0, weightMg: 0, refWeight: 3.00, color: "#EAB308", label: "Color 1 (Grande)" },
+            "Tipo 2": { count: 0, weightMg: 0, refWeight: 1.30, color: "#F59E0B", label: "Color 2 (Mediano)" },
+            "Tipo 3": { count: 0, weightMg: 0, refWeight: 0.33, color: "#F97316", label: "Color 3 (Pequeño)" },
+            "Tipo 4": { count: 0, weightMg: 0, refWeight: 0.02, color: "#EF4444", label: "Color 4 (Fino)" },
+            "Tipo 5": { count: 0, weightMg: 0, refWeight: 0.01, color: "#A855F7", label: "Color >4 (Polvo)" }
+          };
+
+          // Umbrales de Área estimados (mm²)
+          const AREA_THRESHOLDS = {
+            T1: 2.0,  
+            T2: 0.8,  
+            T3: 0.15, 
+            T4: 0.03  
+          };
+
+          Object.keys(labelMap).forEach(key => {
+            const areaPx = labelMap[key];
+            if (areaPx < 5) return; 
+
+            const areaMm = areaPx * mm2PerPxProcessed;
+            totalAreaMm += areaMm;
+
+            let typeKey = "Tipo 5";
+            let assignedWeight = 0.01;
+
+            if (areaMm >= AREA_THRESHOLDS.T1) {
+              typeKey = "Tipo 1";
+              assignedWeight = 3.00;
+            } else if (areaMm >= AREA_THRESHOLDS.T2) {
+              typeKey = "Tipo 2";
+              assignedWeight = 1.30;
+            } else if (areaMm >= AREA_THRESHOLDS.T3) {
+              typeKey = "Tipo 3";
+              assignedWeight = 0.33;
+            } else if (areaMm >= AREA_THRESHOLDS.T4) {
+              typeKey = "Tipo 4";
+              assignedWeight = 0.02;
+            }
+
+            fractions[typeKey].count++;
+            fractions[typeKey].weightMg += assignedWeight;
+            totalWeightMg += assignedWeight;
+
+            detectedParticles.push({
+              id: key,
+              areaMm: areaMm,
+              weightMg: assignedWeight,
+              category: fractions[typeKey].label
+            });
+          });
+
+          const grade = sampleVolume > 0 ? (totalWeightMg / sampleVolume) : 0;
+
+          const vImageData = new ImageData(visualData, width, height);
+          ctx.putImageData(vImageData, 0, 0);
+          setProcessedImage(canvas.toDataURL());
+          
+          const mImageData = new ImageData(maskData, width, height);
+          ctx.putImageData(mImageData, 0, 0);
+          setMaskImage(canvas.toDataURL());
+
+          setParticles(detectedParticles.sort((a,b) => b.areaMm - a.areaMm));
+          setFractionStats(fractions);
+          
+          setResults({
+            count: detectedParticles.length,
+            areaMm: totalAreaMm.toFixed(2),
+            weightMg: totalWeightMg.toFixed(2),
+            weightG: (totalWeightMg / 1000).toFixed(4),
+            grade: grade.toFixed(3), 
+            date: new Date().toLocaleString()
+          });
+
+          setIsProcessing(false);
+        };
+      } catch (err) {
+        console.error("Error en procesamiento:", err);
+        setErrorMsg("Error interno al procesar.");
+        setIsProcessing(false);
+      }
+    }, 100);
+  };
+
+  function rgbToHsv(r, g, b) {
+    r /= 255; g /= 255; b /= 255;
+    const max = Math.max(r, g, b), min = Math.min(r, g, b);
+    let h, s, v = max;
+    const d = max - min;
+    s = max === 0 ? 0 : d / max;
+    if (max === min) { h = 0; } else {
+      switch (max) {
+        case r: h = (g - b) / d + (g < b ? 6 : 0); break;
+        case g: h = (b - r) / d + 2; break;
+        case b: h = (r - g) / d + 4; break;
+      }
+      h /= 6;
+    }
+    return { h: h * 360, s: s * 100, v: v * 100 };
+  }
+
+  const handleReset = () => {
+    if (window.confirm("¿Limpiar mesa de trabajo? Se perderán los datos no guardados.")) {
+      setImage(null); setResults(null); setParticles([]); setProcessedImage(null);
+    }
+  };
+
+  const saveSample = (silent = false) => {
+    if (!results) return false;
+    try {
+      const newSample = {
+        id: Date.now(),
+        code: sampleCode || "S/C",
+        front: sampleFront || "General",
+        date: sampleDate,
+        volume: sampleVolume, 
+        volumeUnit: volumeUnit,
+        results: results,
+      };
+      const updatedHistory = [newSample, ...savedSamples];
+      setSavedSamples(updatedHistory);
+      localStorage.setItem('goldscan_history', JSON.stringify(updatedHistory));
+      if(!silent) alert("✅ Muestra guardada.");
+      return true;
+    } catch (e) { 
+      alert("❌ Error al guardar (Memoria llena)."); 
+      return false;
+    }
+  };
+
+  // --- FUNCIÓN SIGUIENTE MUESTRA ---
+  const handleNextSample = () => {
+    if (!results) return;
+    const saved = saveSample(true);
+    if (!saved) return;
+
+    if (sampleCode) {
+      const match = sampleCode.match(/(\d+)$/);
+      if (match) {
+        const num = parseInt(match[0], 10);
+        const nextNum = num + 1;
+        const paddedNum = String(nextNum).padStart(match[0].length, '0');
+        const newCode = sampleCode.replace(/(\d+)$/, paddedNum);
+        setSampleCode(newCode);
+      }
+    }
+    setImage(null); setResults(null); setParticles([]); setProcessedImage(null); setMaskImage(null);
+  };
+
+  const deleteHistoryItem = (id) => {
+    if (window.confirm("¿Eliminar registro?")) {
+      const updated = savedSamples.filter(s => s.id !== id);
+      setSavedSamples(updated);
+      localStorage.setItem('goldscan_history', JSON.stringify(updated));
+    }
+  };
+
+  // --- ACUMULADOS ---
+  const getAccumulatedStats = () => {
+    if (savedSamples.length === 0) return null;
+    let totalVol = 0;
+    let totalWeightMg = 0;
+    let totalCount = 0;
+    
+    savedSamples.forEach(s => {
+      totalVol += Number(s.volume || 0);
+      totalWeightMg += Number(s.results.weightMg || 0);
+      totalCount += Number(s.results.count || 0);
+    });
+
+    const avgGrade = totalVol > 0 ? (totalWeightMg / totalVol) : 0;
+
+    return {
+      totalVol: totalVol.toFixed(1),
+      totalWeightMg: totalWeightMg.toFixed(2),
+      totalWeightG: (totalWeightMg / 1000).toFixed(4),
+      totalCount,
+      avgGrade: avgGrade.toFixed(3),
+      unit: savedSamples[0]?.volumeUnit || "Lts"
+    };
+  };
+
+  const accumStats = getAccumulatedStats();
+
+  return (
+    <div className="flex h-screen bg-slate-50 font-sans text-slate-800 overflow-hidden">
+      <canvas ref={canvasRef} style={{ display: 'none' }} />
+      <input type="file" ref={fileInputRef} onChange={handleFileInputChange} accept="image/*" style={{ display: 'none' }} />
+
+      {/* --- SIDEBAR IZQUIERDO --- */}
+      <div className="w-80 bg-white border-r border-slate-200 flex flex-col h-full shadow-lg z-10 overflow-y-auto">
+        <div className="p-5 border-b border-slate-100 bg-slate-900 text-white">
+          <div className="flex items-center gap-2 mb-1">
+            <Activity size={20} className="text-yellow-400" />
+            <h1 className="text-lg font-bold tracking-tight">GoldScan CAMAPA TRADING S.A.S</h1>
+          </div>
+          <p className="text-xs text-slate-400">Análisis Granulométrico v6.0</p>
+        </div>
+
+        <div className="p-5 space-y-8">
+          
+          {/* SECCIÓN 1: DATOS DE CAMPO */}
+          <section>
+            <div className="flex items-center gap-2 mb-3 text-slate-700 font-semibold">
+              <FileText size={18} />
+              <h2>Datos de Campo</h2>
+            </div>
+            <div className="space-y-3 bg-slate-50 p-3 rounded-lg border border-slate-200">
+               <div>
+                 <label className="text-xs font-bold text-slate-500 uppercase flex items-center gap-1"><Hash size={10}/> Código Muestreo</label>
+                 <input type="text" value={sampleCode} onChange={e => setSampleCode(e.target.value)} placeholder="Ej: M-104" className="w-full mt-1 p-2 text-sm border border-slate-300 rounded focus:ring-2 focus:ring-yellow-400 outline-none" />
+                 <p className="text-[10px] text-slate-400 mt-1">Se auto-incrementa al dar "Siguiente"</p>
+               </div>
+               <div>
+                 <label className="text-xs font-bold text-slate-500 uppercase flex items-center gap-1"><MapPin size={10}/> Frente / Mina</label>
+                 <input type="text" value={sampleFront} onChange={e => setSampleFront(e.target.value)} placeholder="Ej: Veta Principal" className="w-full mt-1 p-2 text-sm border border-slate-300 rounded focus:ring-2 focus:ring-yellow-400 outline-none" />
+               </div>
+               <div>
+                 <label className="text-xs font-bold text-slate-500 uppercase flex items-center gap-1"><Box size={10}/> Volumen Muestra</label>
+                 <div className="flex gap-2">
+                   <input type="number" value={sampleVolume} onChange={e => setSampleVolume(Number(e.target.value))} className="w-2/3 mt-1 p-2 text-sm border border-slate-300 rounded focus:ring-2 focus:ring-yellow-400 outline-none" />
+                   <select value={volumeUnit} onChange={e => setVolumeUnit(e.target.value)} className="w-1/3 mt-1 p-2 text-sm border border-slate-300 rounded bg-white">
+                     <option value="Lts">Lts</option>
+                     <option value="m3">m³</option>
+                     <option value="kg">kg</option>
+                   </select>
+                 </div>
+               </div>
+            </div>
+          </section>
+
+          <hr className="border-slate-100" />
+
+          {/* SECCIÓN 2: CALIBRACIÓN */}
+          <section>
+            <div className="flex items-center gap-2 mb-3 text-slate-700 font-semibold">
+              <Scale size={18} />
+              <h2>Calibración Escala</h2>
+            </div>
+            <div>
+              <label className="text-xs font-medium text-slate-500 uppercase">Píxeles por mm</label>
+              <input type="number" value={pxToMm} onChange={(e) => setPxToMm(Number(e.target.value))} className="w-full mt-1 p-2 border border-slate-300 rounded focus:ring-2 focus:ring-yellow-400 outline-none transition" />
+              <p className="text-[10px] text-slate-400 mt-1">Usa una regla en la foto para definir esto.</p>
+            </div>
+          </section>
+
+          <hr className="border-slate-100" />
+
+          {/* SECCIÓN 3: DETECCIÓN */}
+          <section>
+            <div className="flex items-center gap-2 mb-3 text-slate-700 font-semibold">
+              <Settings size={18} />
+              <h2>Ajuste Color (HSV)</h2>
+            </div>
+            <div className="bg-slate-50 p-3 rounded-lg border border-slate-200 space-y-4">
+              {[
+                { label: 'Matiz', min: 0, max: 360, valMin: hMin, valMax: hMax, setMin: setHMin, setMax: setHMax, color: 'from-yellow-500 via-yellow-300 to-yellow-600' },
+                { label: 'Saturación', min: 0, max: 100, valMin: sMin, valMax: sMax, setMin: setSMin, setMax: setSMax, color: 'bg-slate-300' },
+                { label: 'Brillo', min: 0, max: 100, valMin: vMin, valMax: vMax, setMin: setVMin, setMax: setVMax, color: 'bg-slate-800' }
+              ].map((c, idx) => (
+                <div key={idx}>
+                  <div className="flex justify-between text-xs mb-1 font-medium text-slate-600">
+                    <span>{c.label}</span><span>{c.valMin} - {c.valMax}</span>
+                  </div>
+                  <div className="flex gap-2">
+                    <input type="range" min={c.min} max={c.max} value={c.valMin} onChange={(e) => c.setMin(Number(e.target.value))} className={`w-full h-1 rounded-lg appearance-none cursor-pointer ${c.color.includes('from') ? 'bg-gradient-to-r ' + c.color : c.color}`} />
+                    <input type="range" min={c.min} max={c.max} value={c.valMax} onChange={(e) => c.setMax(Number(e.target.value))} className={`w-full h-1 rounded-lg appearance-none cursor-pointer ${c.color.includes('from') ? 'bg-gradient-to-r ' + c.color : c.color}`} />
+                  </div>
+                </div>
+              ))}
+            </div>
+          </section>
+        </div>
+      </div>
+
+      {/* --- ÁREA PRINCIPAL --- */}
+      <main className="flex-1 flex flex-col h-full overflow-hidden bg-slate-50/50">
+        
+        {/* HEADER */}
+        <header className="h-16 bg-white border-b border-slate-200 flex items-center justify-between px-6 shadow-sm z-10">
+          <div className="flex items-center gap-4">
+             <h2 className="text-lg font-bold text-slate-700">Mesa de Análisis</h2>
+             {sampleCode && <span className="hidden sm:inline-block px-2 py-1 bg-slate-100 text-slate-500 text-xs rounded font-mono border border-slate-200">{sampleCode}</span>}
+          </div>
+          <div className="flex items-center gap-2">
+             
+             {deferredPrompt && (
+                <button onClick={handleInstallClick} className="flex items-center gap-2 px-3 py-2 bg-slate-900 text-white rounded-lg hover:bg-slate-800 transition shadow-md animate-bounce-slow">
+                   <Download size={16}/> <span className="hidden sm:inline">Instalar App</span>
+                </button>
+             )}
+
+             <button onClick={() => setShowHistoryModal(true)} className="flex items-center gap-2 px-3 py-2 text-slate-600 hover:bg-slate-100 rounded-lg transition font-medium text-sm border border-slate-200">
+                <History size={18} /> <span className="hidden lg:inline">Historial / Acumulado</span>
+             </button>
+
+             {results && (
+              <>
+                <button onClick={handleNextSample} className="flex items-center gap-2 px-3 py-2 rounded-lg bg-green-600 text-white hover:bg-green-700 font-bold transition text-sm shadow-md animate-in fade-in">
+                  <span className="hidden sm:inline">Guardar y Siguiente</span> <ArrowRightCircle size={18}/> 
+                </button>
+                <button onClick={() => setShowReportModal(true)} className="flex items-center gap-2 px-3 py-2 rounded-lg bg-slate-100 text-slate-700 hover:bg-slate-200 font-medium transition text-sm border border-slate-300">
+                  <FileText size={16}/> Reporte
+                </button>
+              </>
+            )}
+            
+            {image ? (
+               !results && (
+                <button onClick={processImage} disabled={isProcessing} className={`flex items-center gap-2 px-4 py-2 rounded-lg font-bold shadow-md transition-all text-sm ${isProcessing ? 'bg-slate-100 text-slate-400 cursor-not-allowed' : 'bg-yellow-400 hover:bg-yellow-500 text-yellow-950'}`}>
+                    {isProcessing ? <RefreshCw className="animate-spin" size={18}/> : <Camera size={18}/>}
+                    {isProcessing ? 'Procesando...' : 'Analizar'}
+                </button>
+               )
+            ) : null}
+
+            {image && !results && (
+               <button onClick={handleReset} className="p-2 text-slate-400 hover:text-red-600 hover:bg-red-50 rounded-lg transition" title="Salir">
+                 <LogOut size={18} />
+               </button>
+            )}
+          </div>
+        </header>
+
+        {/* CONTENIDO */}
+        <div className="flex-1 overflow-y-auto p-4 sm:p-6 relative">
+          
+          {errorMsg && (
+            <div className="mb-4 p-4 bg-red-50 border border-red-200 rounded-lg flex items-center gap-3 text-red-700">
+              <AlertCircle size={20}/> <span>{errorMsg}</span>
+              <button onClick={() => setErrorMsg(null)} className="ml-auto hover:bg-red-100 p-1 rounded"><X size={16}/></button>
+            </div>
+          )}
+          
+          {!image ? (
+            <div 
+              className={`h-full flex flex-col items-center justify-center border-4 border-dashed rounded-3xl bg-white p-12 text-center transition-all cursor-pointer relative ${isDragging ? 'border-yellow-400 bg-yellow-50' : 'border-slate-300 hover:bg-slate-50'}`}
+              onDragOver={handleDragOver} onDragLeave={handleDragLeave} onDrop={handleDrop}
+              onClick={() => fileInputRef.current.click()}
+            >
+              <div className="w-24 h-24 bg-yellow-100 rounded-full flex items-center justify-center mb-6 text-yellow-600">
+                <Upload size={48} />
+              </div>
+              <h3 className="text-2xl font-bold text-slate-800 mb-2">Cargar Fotografía de Muestra</h3>
+              <p className="text-slate-500 max-w-md mb-6">Arrastra la imagen o haz clic aquí.</p>
+            </div>
+          ) : (
+            <div className="flex flex-col gap-6 max-w-7xl mx-auto pb-20">
+              
+              {/* --- DASHBOARD --- */}
+              {results && (
+                <div className="animate-fade-in-up space-y-6">
+                  
+                  {/* Fila 1: KPIs */}
+                  <div className="grid grid-cols-1 md:grid-cols-4 gap-4">
+                    <div className="bg-white p-5 rounded-2xl border border-slate-100 shadow-sm">
+                       <p className="text-xs font-bold text-slate-400 uppercase">Volumen Procesado</p>
+                       <p className="text-2xl font-black text-slate-800 mt-1">{sampleVolume} <span className="text-sm font-normal">{volumeUnit}</span></p>
+                       <div className="mt-2 w-full bg-slate-100 h-1 rounded-full"><div className="bg-slate-400 h-1 rounded-full w-full"></div></div>
+                    </div>
+
+                    <div className="bg-white p-5 rounded-2xl border border-slate-100 shadow-sm">
+                       <p className="text-xs font-bold text-slate-400 uppercase">Peso Total Oro</p>
+                       <p className="text-2xl font-black text-purple-600 mt-1">{results.weightMg} <span className="text-sm font-normal">mg</span></p>
+                       <div className="mt-2 w-full bg-purple-100 h-1 rounded-full"><div className="bg-purple-500 h-1 rounded-full w-2/3"></div></div>
+                    </div>
+
+                    <div className="bg-white p-5 rounded-2xl border border-slate-100 shadow-sm">
+                       <p className="text-xs font-bold text-slate-400 uppercase">Partículas</p>
+                       <p className="text-2xl font-black text-blue-600 mt-1">{results.count} <span className="text-sm font-normal">und</span></p>
+                       <div className="mt-2 w-full bg-blue-100 h-1 rounded-full"><div className="bg-blue-500 h-1 rounded-full w-1/2"></div></div>
+                    </div>
+
+                    <div className="bg-gradient-to-br from-yellow-400 to-yellow-500 p-5 rounded-2xl shadow-lg text-yellow-950">
+                       <div className="flex justify-between items-start">
+                          <div>
+                             <p className="text-xs font-bold text-yellow-800/70 uppercase tracking-wider">Tenor / Ley</p>
+                             <p className="text-3xl font-black mt-1">{results.grade}</p>
+                             <p className="text-xs font-medium mt-1 opacity-70">mg / {volumeUnit}</p>
+                          </div>
+                          <div className="p-2 bg-white/20 rounded-lg backdrop-blur-sm"><Droplets size={20}/></div>
+                       </div>
+                    </div>
+                  </div>
+
+                  {/* Fila 2: Tabla Clasificación */}
+                  <div className="grid grid-cols-1 gap-6">
+                    <div className="bg-white p-6 rounded-2xl border border-slate-100 shadow-sm">
+                      <h3 className="text-sm font-bold text-slate-700 flex items-center gap-2 mb-4">
+                        <PieChart size={16} /> Clasificación Granulométrica (Tabla Referencia)
+                      </h3>
+                      <div className="overflow-x-auto">
+                        <table className="w-full text-sm text-left">
+                          <thead className="bg-slate-50 text-slate-500 font-medium border-b border-slate-100">
+                            <tr>
+                              <th className="px-4 py-3">Clasificación</th>
+                              <th className="px-4 py-3 text-center">Peso Unitario (Ref)</th>
+                              <th className="px-4 py-3 text-center">Cantidad</th>
+                              <th className="px-4 py-3 text-right">Peso Total (mg)</th>
+                              <th className="px-4 py-3 text-right">% Aporte</th>
+                            </tr>
+                          </thead>
+                          <tbody className="divide-y divide-slate-50">
+                            {Object.entries(fractionStats).map(([key, stat]) => {
+                               const totalW = parseFloat(results.weightMg);
+                               const percent = totalW > 0 ? (stat.weightMg / totalW) * 100 : 0;
+                               return (
+                                <tr key={key} className={stat.count > 0 ? "bg-white" : "opacity-40"}>
+                                  <td className="px-4 py-3 flex items-center gap-2">
+                                    <div className="w-3 h-3 rounded-full" style={{backgroundColor: stat.color}}></div>
+                                    <div>
+                                        <span className="font-bold text-slate-700">{key}</span>
+                                        <span className="block text-xs text-slate-400">{stat.label}</span>
+                                    </div>
+                                  </td>
+                                  <td className="px-4 py-3 text-center text-slate-500">{stat.refWeight} mg</td>
+                                  <td className="px-4 py-3 text-center font-bold text-slate-800">{stat.count}</td>
+                                  <td className="px-4 py-3 text-right font-mono font-bold text-slate-900">{stat.weightMg.toFixed(2)}</td>
+                                  <td className="px-4 py-3 text-right">
+                                    <span className="text-xs font-medium bg-slate-100 px-2 py-1 rounded text-slate-600">{percent.toFixed(1)}%</span>
+                                  </td>
+                                </tr>
+                               );
+                            })}
+                          </tbody>
+                          <tfoot className="bg-slate-50 font-bold text-slate-800 border-t border-slate-200">
+                            <tr>
+                                <td colSpan={2} className="px-4 py-3 text-right">TOTALES</td>
+                                <td className="px-4 py-3 text-center">{results.count}</td>
+                                <td className="px-4 py-3 text-right">{results.weightMg} mg</td>
+                                <td></td>
+                            </tr>
+                          </tfoot>
+                        </table>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              )}
+
+              {/* VISUALIZADOR */}
+              <div className="bg-white rounded-2xl border border-slate-200 shadow-sm overflow-hidden min-h-[500px] flex flex-col">
+                <div className="border-b border-slate-100 flex">
+                   <button onClick={() => setActiveTab('visual')} className={`px-6 py-4 text-sm font-bold transition ${activeTab === 'visual' ? 'text-yellow-600 border-b-2 border-yellow-500 bg-yellow-50/50' : 'text-slate-500 hover:text-slate-800'}`}>Partículas Detectadas</button>
+                   <button onClick={() => setActiveTab('mask')} className={`px-6 py-4 text-sm font-bold transition ${activeTab === 'mask' ? 'text-yellow-600 border-b-2 border-yellow-500 bg-yellow-50/50' : 'text-slate-500 hover:text-slate-800'}`}>Filtro (Máscara)</button>
+                </div>
+                <div className="flex-1 bg-slate-100/50 p-4 flex items-center justify-center overflow-auto">
+                   {activeTab === 'visual' ? (
+                      processedImage ? <img src={processedImage} className="max-h-[600px] object-contain rounded-lg shadow-md" alt="Result"/> : <img src={image} className="max-h-[600px] object-contain rounded-lg opacity-80" alt="Orig"/>
+                   ) : (
+                      maskImage ? <img src={maskImage} className="max-h-[600px] object-contain rounded-lg shadow-md border" alt="Mask"/> : <div className="text-slate-400 flex flex-col items-center"><AlertCircle className="mb-2"/>Sin datos</div>
+                   )}
+                </div>
+              </div>
+            </div>
+          )}
+        </div>
+
+        {/* --- REPORT MODAL --- */}
+        {showReportModal && results && (
+          <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/60 backdrop-blur-sm p-4">
+            <div className="bg-white w-full max-w-lg rounded-2xl shadow-2xl overflow-hidden flex flex-col max-h-[90vh]">
+               <div className="bg-slate-900 text-white p-6 flex justify-between items-center">
+                  <div>
+                    <h3 className="font-bold text-xl flex items-center gap-2"><FileText className="text-yellow-400"/> Reporte Técnico</h3>
+                    <p className="text-slate-400 text-xs mt-1 font-mono">{sampleCode}</p>
+                  </div>
+                  <button onClick={() => setShowReportModal(false)} className="bg-white/10 hover:bg-white/20 p-2 rounded-full"><X size={20}/></button>
+               </div>
+               <div className="p-8 overflow-y-auto space-y-6">
+                  <div className="grid grid-cols-2 gap-4 border-b border-slate-100 pb-4">
+                     <div>
+                        <p className="text-xs text-slate-500 uppercase font-bold">Ubicación</p>
+                        <p className="font-medium text-slate-800">{sampleFront || "-"}</p>
+                     </div>
+                     <div className="text-right">
+                        <p className="text-xs text-slate-500 uppercase font-bold">Volumen</p>
+                        <p className="font-medium text-slate-800">{sampleVolume} {volumeUnit}</p>
+                     </div>
+                  </div>
+
+                  <div className="bg-yellow-50 rounded-xl p-6 border border-yellow-100 space-y-3">
+                     <div className="flex justify-between items-center">
+                        <span className="font-bold text-yellow-800">Ley Calculada</span>
+                        <span className="font-black text-2xl text-yellow-700">{results.grade} <span className="text-sm font-medium">mg/{volumeUnit}</span></span>
+                     </div>
+                  </div>
+                  
+                  <div>
+                     <p className="text-xs text-slate-500 uppercase font-bold mb-2">Desglose por Tipo</p>
+                     <div className="space-y-1">
+                        {Object.entries(fractionStats).map(([key, stat]) => (
+                             <div key={key} className="flex items-center justify-between text-sm p-2 bg-slate-50 rounded border border-slate-100">
+                                <span className="font-medium text-slate-700">{key} <span className="text-xs text-slate-400">({stat.refWeight}mg)</span></span>
+                                <div className="flex gap-4">
+                                   <span className="text-slate-500 text-xs">{stat.count} und.</span>
+                                   <span className="font-mono font-bold text-slate-900">{stat.weightMg.toFixed(2)} mg</span>
+                                </div>
+                             </div>
+                        ))}
+                     </div>
+                     <div className="mt-3 text-right font-bold border-t pt-2">Total: {results.weightMg} mg</div>
+                  </div>
+               </div>
+               <div className="p-6 bg-slate-50 border-t border-slate-100 flex gap-3">
+                  <button onClick={() => window.print()} className="flex-1 py-3 bg-slate-900 text-white font-bold rounded-lg flex justify-center items-center gap-2"><Printer size={18}/> Imprimir</button>
+               </div>
+            </div>
+          </div>
+        )}
+
+        {/* --- HISTORY MODAL (CON ACUMULADO) --- */}
+        {showHistoryModal && (
+          <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/60 backdrop-blur-sm p-4 animate-in zoom-in duration-200">
+            <div className="bg-white w-full max-w-4xl rounded-2xl shadow-2xl overflow-hidden flex flex-col max-h-[85vh]">
+               <div className="bg-slate-900 text-white p-5 flex justify-between items-center">
+                  <h3 className="font-bold text-xl flex items-center gap-2"><History className="text-yellow-400"/> Historial y Acumulado</h3>
+                  <button onClick={() => setShowHistoryModal(false)} className="bg-white/10 hover:bg-white/20 p-2 rounded-full"><X size={20}/></button>
+               </div>
+               
+               <div className="flex-1 overflow-y-auto p-0 bg-slate-50">
+                    
+                    {/* PANEL ACUMULADO SUPERIOR */}
+                    {accumStats && (
+                      <div className="p-6 bg-white border-b border-slate-200">
+                        <h4 className="text-sm font-bold text-slate-500 uppercase flex items-center gap-2 mb-4"><Sigma size={16}/> Resumen Total del Proyecto</h4>
+                        <div className="grid grid-cols-1 sm:grid-cols-4 gap-4">
+                           <div className="p-4 bg-slate-50 rounded-xl border border-slate-100">
+                              <p className="text-xs text-slate-500">Volumen Total</p>
+                              <p className="text-xl font-black text-slate-800">{accumStats.totalVol} <span className="text-xs font-normal">{accumStats.unit}</span></p>
+                           </div>
+                           <div className="p-4 bg-purple-50 rounded-xl border border-purple-100">
+                              <p className="text-xs text-purple-600">Oro Total (mg)</p>
+                              <p className="text-xl font-black text-purple-700">{accumStats.totalWeightMg}</p>
+                           </div>
+                           <div className="p-4 bg-yellow-50 rounded-xl border border-yellow-100">
+                              <p className="text-xs text-yellow-700">Ley Promedio</p>
+                              <p className="text-xl font-black text-yellow-800">{accumStats.avgGrade}</p>
+                           </div>
+                           <div className="p-4 bg-blue-50 rounded-xl border border-blue-100">
+                              <p className="text-xs text-blue-600">Muestras</p>
+                              <p className="text-xl font-black text-blue-700">{savedSamples.length}</p>
+                           </div>
+                        </div>
+                      </div>
+                    )}
+
+                    {/* LISTA DE MUESTRAS */}
+                    <div className="bg-white">
+                        <table className="w-full text-sm text-left">
+                          <thead className="bg-slate-50 text-slate-500 font-medium border-b border-slate-100 sticky top-0 shadow-sm">
+                              <tr>
+                                <th className="px-6 py-3">Código</th>
+                                <th className="px-6 py-3">Frente</th>
+                                <th className="px-6 py-3">Volumen</th>
+                                <th className="px-6 py-3 text-right">Peso (mg)</th>
+                                <th className="px-6 py-3 text-right">Ley</th>
+                                <th className="px-6 py-3 text-center"></th>
+                              </tr>
+                          </thead>
+                          <tbody className="divide-y divide-slate-100">
+                              {savedSamples.map((sample) => (
+                                <tr key={sample.id} className="hover:bg-slate-50 transition">
+                                    <td className="px-6 py-3 font-mono font-bold text-slate-800">{sample.code}</td>
+                                    <td className="px-6 py-3 text-slate-600">{sample.front}</td>
+                                    <td className="px-6 py-3 text-slate-600">{sample.volume} {sample.volumeUnit}</td>
+                                    <td className="px-6 py-3 text-right font-bold text-purple-700">{sample.results.weightMg}</td>
+                                    <td className="px-6 py-3 text-right text-yellow-700 font-medium">{sample.results.grade}</td>
+                                    <td className="px-6 py-3 text-center">
+                                      <button onClick={() => deleteHistoryItem(sample.id)} className="text-red-400 hover:text-red-600 p-2"><Trash2 size={16}/></button>
+                                    </td>
+                                </tr>
+                              ))}
+                              {savedSamples.length === 0 && (
+                                <tr>
+                                  <td colSpan="6" className="text-center p-10 text-slate-400">No hay muestras en el historial.</td>
+                                </tr>
+                              )}
+                          </tbody>
+                        </table>
+                    </div>
+               </div>
+            </div>
+          </div>
+        )}
+
+      </main>
+    </div>
+  );
+}
